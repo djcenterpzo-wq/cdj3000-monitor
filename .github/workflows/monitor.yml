@@ -1,0 +1,83 @@
+name: Monitor CDJ-3000
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+# One run at a time. A newer queued run replaces an older queued run;
+# the job checks out main when it starts, so it sees state pushed by the
+# run that just finished.
+concurrency:
+  group: cdj3000-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run monitor
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python monitor.py
+
+      - name: Save state and keep the schedule alive
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          push_main() {
+            local attempt
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                return 0
+              fi
+              echo "push falló (intento ${attempt}); se rebasea sobre main"
+              git pull --rebase --no-edit origin main
+              sleep 2
+            done
+            echo "ERROR: no se pudo publicar el estado en main" >&2
+            return 1
+          }
+
+          git add -- seen.json fetch_state.json
+          if git diff --cached --quiet; then
+            echo "Estado sin cambios; no hay commit."
+          else
+            git commit -m "chore: update monitor state"
+            push_main
+          fi
+
+          # GitHub turns off scheduled workflows on a public repository after
+          # 60 days without a commit. New listings already create a commit.
+          # If nothing has changed for 45 days, leave one empty commit so the
+          # cron is still enabled. Pushes with GITHUB_TOKEN do not start
+          # another workflow run.
+          age_days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "Último commit hace ${age_days} día(s)."
+          if [ "$age_days" -lt 45 ]; then
+            echo "Hay actividad reciente; no hace falta keepalive."
+            exit 0
+          fi
+          git commit --allow-empty -m "chore: keepalive so the CDJ monitor schedule stays enabled"
+          push_main
