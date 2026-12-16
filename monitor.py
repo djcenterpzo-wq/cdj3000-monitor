@@ -2,16 +2,22 @@
 """Guitar Center USED Pioneer/AlphaTheta CDJ-3000 / CDJ-3000X monitor.
 
 Queries Guitar Center's public Algolia index (the same search the website
-uses) and posts new used listings to ntfy. The topic is read from the
-NTFY_TOPIC environment variable. There is no email path.
+uses). New used listings are sent to ntfy and by email. Topics and SMTP
+credentials come from the environment. Secret values are never logged.
+
+A test alert is sent only when TEST_ALERT is true. Scheduled runs leave
+that unset, so a commit message that once asked for a test is not repeated.
 """
 
 import json
 import os
 import re
+import smtplib
+import ssl
 import sys
 import time
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 
 import requests
@@ -46,6 +52,10 @@ ACCESSORY = re.compile(
 )
 # One warning after this many failed runs, then silence until a fetch works.
 FAILURE_WARN_AFTER = 3
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+TEST_TEXT = "Prueba del monitor CDJ-3000 desde GitHub Actions"
+SECRET_NAMES = ("NTFY_TOPIC", "SMTP_USER", "SMTP_PASS", "MAIL_TO")
 
 
 def log(message, *, err=False):
@@ -53,16 +63,38 @@ def log(message, *, err=False):
     print(f"{stamp} {message}", file=sys.stderr if err else sys.stdout, flush=True)
 
 
-def require_topic():
-    topic = os.environ.get("NTFY_TOPIC", "").strip()
-    if not topic:
-        log(
-            "ERROR: NTFY_TOPIC no está definido. "
-            "Configura el secreto del repositorio NTFY_TOPIC (el tema de ntfy) y vuelve a ejecutar.",
-            err=True,
-        )
-        return None
-    return topic
+def env_value(name):
+    return os.environ.get(name, "").strip()
+
+
+def redact(text):
+    redacted = str(text)
+    for name in SECRET_NAMES:
+        raw = os.environ.get(name, "")
+        for value in {raw, raw.strip()}:
+            if value:
+                redacted = redacted.replace(value, f"<{name}>")
+    return redacted
+
+
+def wants_test_alert():
+    return env_value("TEST_ALERT").lower() in {"1", "true", "yes"}
+
+
+def ntfy_topic():
+    return env_value("NTFY_TOPIC")
+
+
+def smtp_settings():
+    user = env_value("SMTP_USER")
+    password = env_value("SMTP_PASS")
+    recipient = env_value("MAIL_TO")
+    missing = [
+        name
+        for name, value in (("SMTP_USER", user), ("SMTP_PASS", password), ("MAIL_TO", recipient))
+        if not value
+    ]
+    return user, password, recipient, missing
 
 
 def listing_from_hit(hit):
@@ -174,10 +206,49 @@ def publish(topic, subject, body, *, priority, tags):
         response = requests.post("https://ntfy.sh/", json=payload, timeout=30)
         response.raise_for_status()
     except requests.RequestException as exc:
-        log(f"NTFY FAILED ({exc})", err=True)
+        log(f"NTFY FAILED ({redact(exc)})", err=True)
         return False
     log(f"NTFY SENT: {subject}")
     return True
+
+
+def send_email(subject, body):
+    user, password, recipient, missing = smtp_settings()
+    if missing:
+        log(f"EMAIL FAILED: falta {', '.join(missing)}", err=True)
+        return False
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = user
+    message["To"] = recipient
+    message.set_content(body[:3800])
+    try:
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=30) as smtp:
+            smtp.login(user, password)
+            smtp.send_message(message)
+    except Exception as exc:
+        log(f"EMAIL FAILED ({type(exc).__name__}: {redact(exc)})", err=True)
+        return False
+    log(f"EMAIL SENT: {subject}")
+    return True
+
+
+def deliver(ntfy_subject, email_subject, body, *, priority, tags):
+    """Try ntfy and email. Succeeds when at least one channel accepts the alert."""
+    topic = ntfy_topic()
+    if topic:
+        ntfy_ok = publish(topic, ntfy_subject, body, priority=priority, tags=tags)
+    else:
+        log("NTFY FAILED: falta NTFY_TOPIC", err=True)
+        ntfy_ok = False
+    email_ok = send_email(email_subject, body)
+    if ntfy_ok or email_ok:
+        if not (ntfy_ok and email_ok):
+            log("un canal falló; el otro envió el aviso")
+        return True
+    log("fallaron ntfy y el correo", err=True)
+    return False
 
 
 def load_json(path, default):
@@ -215,7 +286,7 @@ def load_failures():
     return {"consecutive_failures": max(0, count), "warned": bool(data.get("warned"))}
 
 
-def note_fetch_failure(topic, error):
+def note_fetch_failure(error):
     state = load_failures()
     if state is None:
         state = {"consecutive_failures": 0, "warned": False}
@@ -235,7 +306,8 @@ def note_fetch_failure(topic, error):
             f"Último error: {text}\n\n"
             "No se enviará otro aviso de este fallo hasta que una consulta vuelva a funcionar."
         )
-        if publish(topic, subject, body, priority=4, tags=["warning"]):
+        email_subject = "[CDJ-3000] Guitar Center no responde"
+        if deliver(subject, email_subject, body, priority=4, tags=["warning"]):
             state["warned"] = True
     write_json(FAILURE_PATH, state)
 
@@ -251,9 +323,26 @@ def note_fetch_success():
 
 
 def main():
-    topic = require_topic()
-    if not topic:
+    ntfy_ready = bool(ntfy_topic())
+    email_missing = smtp_settings()[3]
+    if not ntfy_ready and email_missing:
+        log(
+            "ERROR: no hay ningún canal configurado. "
+            "Define NTFY_TOPIC, o SMTP_USER, SMTP_PASS y MAIL_TO.",
+            err=True,
+        )
         return 1
+    if not ntfy_ready:
+        log("NTFY_TOPIC no está definido; ese canal no se usará.", err=True)
+    if email_missing:
+        log(f"Falta {', '.join(email_missing)}; el correo no se usará.", err=True)
+
+    exit_code = 0
+    if wants_test_alert():
+        log("enviando aviso de prueba")
+        if not deliver(TEST_TEXT, TEST_TEXT, TEST_TEXT, priority=5, tags=["loud_sound"]):
+            exit_code = 1
+
     seen = load_json(STATE_PATH, None)
     if seen is None:
         log(
@@ -262,10 +351,11 @@ def main():
             err=True,
         )
         return 1
+
     try:
         current = fetch()
     except Exception as exc:
-        note_fetch_failure(topic, exc)
+        note_fetch_failure(exc)
         return 1
     note_fetch_success()
     new = [item for key, item in current.items() if key not in seen]
@@ -273,19 +363,19 @@ def main():
     for item in new:
         log(f"nuevo {item['id']} {item['title']} {money(item['price'])} {item['store']}")
     if new:
-        subject = f"[CDJ-3000 monitor] {len(new)} listado(s) NUEVO(S) usado(s) en Guitar Center"
+        ntfy_subject = f"[CDJ-3000 monitor] {len(new)} listado(s) NUEVO(S) usado(s) en Guitar Center"
+        email_subject = f"[CDJ-3000] {len(new)} usado(s) nuevo(s) en Guitar Center"
         body = f"Nuevos:\n\n{fmt(new)}\n\nBúsqueda: {SEARCH_URL}"
-        if not publish(topic, subject, body, priority=5, tags=["loud_sound"]):
-            log("el aviso no salió; esos IDs siguen fuera de seen.json para reintentar", err=True)
+        if not deliver(ntfy_subject, email_subject, body, priority=5, tags=["loud_sound"]):
+            log("ningún canal envió el aviso; esos IDs siguen fuera de seen.json para reintentar", err=True)
             return 1
+        now = datetime.now().isoformat(timespec="seconds")
+        for item in new:
+            seen[item["id"]] = {"title": item["title"], "first_seen": now}
+        write_json(STATE_PATH, seen)
     else:
         log("sin avisos")
-        return 0
-    now = datetime.now().isoformat(timespec="seconds")
-    for item in new:
-        seen[item["id"]] = {"title": item["title"], "first_seen": now}
-    write_json(STATE_PATH, seen)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

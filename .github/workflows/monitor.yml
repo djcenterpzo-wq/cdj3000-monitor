@@ -1,9 +1,21 @@
 name: Monitor CDJ-3000
 
 on:
+  push:
+    branches:
+      - main
+    # State commits must not start another run or another test alert.
+    paths-ignore:
+      - seen.json
+      - fetch_state.json
   schedule:
     - cron: "*/20 * * * *"
   workflow_dispatch:
+    inputs:
+      test:
+        description: "Enviar aviso de prueba (ntfy y correo)"
+        type: boolean
+        default: false
 
 # One run at a time. A newer queued run replaces an older queued run;
 # the job checks out main when it starts, so it sees state pushed by the
@@ -18,7 +30,7 @@ permissions:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -37,6 +49,12 @@ jobs:
       - name: Run monitor
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          # Only the triggering event can ask for a test. A later scheduled
+          # run on the same commit must not send another one.
+          TEST_ALERT: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.test == 'true') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[test-alert]')) }}
         run: python monitor.py
 
       - name: Save state and keep the schedule alive
